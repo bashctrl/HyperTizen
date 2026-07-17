@@ -64,19 +64,60 @@ namespace HyperTizen
 
         [DllImport("/usr/lib/libvideoenhance.so", CallingConvention = CallingConvention.Cdecl, EntryPoint = "ve_get_rgb_measure_pixel")]
         private static extern int MeasurePixel7(int i, out Color color);
-        
+
+        // Tizen 9/10 (2025+ / Micro RGB) renamed these with a "ppi_" prefix.
+        [DllImport("/usr/lib/libvideoenhance.so", CallingConvention = CallingConvention.Cdecl, EntryPoint = "ppi_ve_get_rgb_measure_condition")]
+        private static extern int MeasureConditionPpi(out Condition unknown);
+
+        [DllImport("/usr/lib/libvideoenhance.so", CallingConvention = CallingConvention.Cdecl, EntryPoint = "ppi_ve_set_rgb_measure_position")]
+        private static extern int MeasurePositionPpi(int i, int x, int y);
+
+        [DllImport("/usr/lib/libvideoenhance.so", CallingConvention = CallingConvention.Cdecl, EntryPoint = "ppi_ve_get_rgb_measure_pixel")]
+        private static extern int MeasurePixelPpi(int i, out Color color);
+
+        // Which set of entry points this firmware actually exports.
+        private enum VeApi { Legacy, V7, Ppi }
+        private static readonly VeApi _api = DetectApi();
+
+        private static VeApi DetectApi()
+        {
+            try
+            {
+                var h = NativeLibrary.Load("/usr/lib/libvideoenhance.so");
+                if (NativeLibrary.TryGetExport(h, "ppi_ve_get_rgb_measure_condition", out _)) return VeApi.Ppi;
+                if (NativeLibrary.TryGetExport(h, "ve_get_rgb_measure_condition", out _)) return VeApi.V7;
+                return VeApi.Legacy;
+            }
+            catch { return IsTizen7OrHigher ? VeApi.V7 : VeApi.Legacy; }
+        }
+
+        private static int DoMeasureCondition(out Condition c)
+        {
+            if (_api == VeApi.Ppi) return MeasureConditionPpi(out c);
+            if (_api == VeApi.V7) return MeasureCondition7(out c);
+            return MeasureCondition(out c);
+        }
+
+        private static int DoMeasurePosition(int i, int x, int y)
+        {
+            if (_api == VeApi.Ppi) return MeasurePositionPpi(i, x, y);
+            if (_api == VeApi.V7) return MeasurePosition7(i, x, y);
+            return MeasurePosition(i, x, y);
+        }
+
+        private static int DoMeasurePixel(int i, out Color color)
+        {
+            if (_api == VeApi.Ppi) return MeasurePixelPpi(i, out color);
+            if (_api == VeApi.V7) return MeasurePixel7(i, out color);
+            return MeasurePixel(i, out color);
+        }
+
         public static bool GetCondition()
         {
             int res = -1;
             try
             {
-                if (!IsTizen7OrHigher)
-                {
-                    res = MeasureCondition(out _condition);
-                } else
-                {
-                    res = MeasureCondition7(out _condition);
-                }
+                res = DoMeasureCondition(out _condition);
             } catch
             {
                 Notification notification = new Notification
@@ -118,15 +159,8 @@ namespace HyperTizen
                     int y = (int)(_capturedPoints[i].Y * (double)_condition.Height) - _condition.PixelDensityY / 2;
                     x = (x >= _condition.Width - _condition.PixelDensityX) ? _condition.Width - (_condition.PixelDensityX + 1) : x;
                     y = (y >= _condition.Height - _condition.PixelDensityY) ? (_condition.Height - _condition.PixelDensityY + 1) : y;
-                    int res;
-                    if (!IsTizen7OrHigher)
-                    {
-                        res = MeasurePosition(j, x, y);
-                    } else
-                    {
-                        res = MeasurePosition7(j, x, y);
-                    }
-                  
+                    int res = DoMeasurePosition(j, x, y);
+
                     i++;
                     if (res < 0)
                     {
@@ -143,15 +177,7 @@ namespace HyperTizen
                 {
                     Color color;
 
-                    int res;
-
-                    if (!IsTizen7OrHigher)
-                    {
-                        res = MeasurePixel(k, out color);
-                    } else
-                    {
-                        res = MeasurePixel7(k, out color);
-                    }
+                    int res = DoMeasurePixel(k, out color);
 
                     if (res < 0)
                     {
