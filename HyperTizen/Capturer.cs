@@ -3,6 +3,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 using SkiaSharp;
+using Tizen.Applications;
 using Tizen.Applications.Notifications;
 using Tizen.System;
 
@@ -75,8 +76,10 @@ namespace HyperTizen
         [DllImport("/usr/lib/libvideoenhance.so", CallingConvention = CallingConvention.Cdecl, EntryPoint = "ppi_ve_get_rgb_measure_pixel")]
         private static extern int MeasurePixelPpi(int i, out Color color);
 
-        // Which set of entry points this firmware actually exports.
-        private enum VeApi { Legacy, V7, Ppi }
+        // Which set of entry points this firmware actually exports. Unsupported
+        // means libvideoenhance.so loaded but exports none of the three RGB-measure
+        // symbol sets we know about -> capture cannot work on this device.
+        private enum VeApi { Unsupported, Legacy, V7, Ppi }
         private static readonly VeApi _api = DetectApi();
 
         private static VeApi DetectApi()
@@ -86,9 +89,34 @@ namespace HyperTizen
                 var h = NativeLibrary.Load("/usr/lib/libvideoenhance.so");
                 if (NativeLibrary.TryGetExport(h, "ppi_ve_get_rgb_measure_condition", out _)) return VeApi.Ppi;
                 if (NativeLibrary.TryGetExport(h, "ve_get_rgb_measure_condition", out _)) return VeApi.V7;
-                return VeApi.Legacy;
+                if (NativeLibrary.TryGetExport(h, "cs_ve_get_rgb_measure_condition", out _)) return VeApi.Legacy;
+                return VeApi.Unsupported;
             }
-            catch { return IsTizen7OrHigher ? VeApi.V7 : VeApi.Legacy; }
+            catch
+            {
+                // Couldn't even load/probe the library. Fall back to the old
+                // version heuristic rather than declaring the TV unsupported, in
+                // case NativeLibrary.Load misbehaves on a firmware where the
+                // P/Invoke path would still resolve.
+                return IsTizen7OrHigher ? VeApi.V7 : VeApi.Legacy;
+            }
+        }
+
+        // Human-readable name of the symbol set this firmware resolved to. Also
+        // written to the "detectedApi" preference (readable over the config
+        // websocket) so a black-frame report can be diagnosed without a debugger.
+        public static string DetectedApi
+        {
+            get
+            {
+                switch (_api)
+                {
+                    case VeApi.Ppi: return "ppi_ve_ (Tizen 9/10)";
+                    case VeApi.V7: return "ve_ (Tizen 7/8)";
+                    case VeApi.Legacy: return "cs_ve_ (legacy)";
+                    default: return "none (unsupported)";
+                }
+            }
         }
 
         private static int DoMeasureCondition(out Condition c)
@@ -112,30 +140,61 @@ namespace HyperTizen
             return MeasurePixel(i, out color);
         }
 
+        private static bool _diagPosted = false;
+
+        private static void PostNotification(string content)
+        {
+            Notification notification = new Notification
+            {
+                Title = "HyperTizen",
+                Content = content,
+                Count = 1
+            };
+            NotificationManager.Post(notification);
+        }
+
         public static bool GetCondition()
         {
+            if (_api == VeApi.Unsupported)
+            {
+                // libvideoenhance.so exports none of the RGB-measure symbol sets
+                // we know about, so there is nothing to call. Say so explicitly
+                // instead of blindly invoking a missing entry point.
+                Preference.Set("detectedApi", "none (unsupported) - no RGB-measure symbols in libvideoenhance.so");
+                PostNotification("Your TV does not support the required functions for HyperTizen. (libvideoenhance.so exports no known RGB-measure symbols)");
+                return false;
+            }
+
             int res = -1;
             try
             {
                 res = DoMeasureCondition(out _condition);
             } catch
             {
-                Notification notification = new Notification
-                {
-                    Title = "HyperTizen",
-                    Content = "Your TV does not support the required functions for HyperTizen.",
-                    Count = 1
-                };
-
-                NotificationManager.Post(notification);
+                Preference.Set("detectedApi", DetectedApi + " (measure call threw)");
+                PostNotification("Your TV does not support the required functions for HyperTizen.");
+                return false;
             }
+
             if (res < 0)
             {
+                Preference.Set("detectedApi", DetectedApi + " (condition read returned " + res + ")");
                 return false;
-            } else
-            {
-                return true;
             }
+
+            // Success. Record which symbol set resolved and what the panel
+            // reported, so a "stream healthy but frames are black" case can be
+            // told apart from a symbol mismatch without attaching a debugger.
+            if (!_diagPosted)
+            {
+                string diag = DetectedApi + "  " + _condition.Width + "x" + _condition.Height
+                    + ", pts=" + _condition.ScreenCapturePoints
+                    + ", density=" + _condition.PixelDensityX + "x" + _condition.PixelDensityY;
+                Preference.Set("detectedApi", diag);
+                PostNotification("HyperTizen capture API: " + diag);
+                _diagPosted = true;
+            }
+            return true;
         }
 
         public static void SetCapturePoints(CapturePoint[] capturePoints)
